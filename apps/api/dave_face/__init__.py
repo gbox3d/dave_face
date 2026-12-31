@@ -1,3 +1,3 @@
-"""dave_face — Raspberry Pi 5 + Hailo-10H 1:1 얼굴 인증 API."""
+"""Dave Face GPU 얼굴 등록·인식 서비스."""
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"

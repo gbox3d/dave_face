@@ -1,4 +1,4 @@
-"""InferenceEngine 격리 테스트 — 실제 워커 스레드를 돌리되 NPU 는 열지 않는다."""
+"""InferenceEngine 격리 테스트 — 실제 워커 스레드를 돌리되 GPU 는 열지 않는다."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -136,7 +136,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(pipeline.calls, 1)
 
     def test_sdk_is_never_imported_by_tests(self):
-        self.assertEqual([m for m in sys.modules if m.startswith("hailo_platform")], [])
+        self.assertEqual([m for m in sys.modules if m.startswith("onnxruntime")], [])
 
 
 if __name__ == "__main__":

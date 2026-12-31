@@ -1,46 +1,27 @@
-# _forAI Guide
+# Dave Face 작업 인수인계
 
 ## 목차
 
-- [한 줄 요약](#한-줄-요약)
+- [현재 서비스](#현재-서비스)
 - [읽는 순서](#읽는-순서)
-- [문서 역할](#문서-역할)
-- [현재 스냅샷](#현재-스냅샷)
 - [유지 규칙](#유지-규칙)
 
-## 한 줄 요약
+## 현재 서비스
 
-이 디렉터리는 `dave_face`(Raspberry Pi 5 + Hailo-10H 얼굴 인식 성능 데모) 작업을 이어받을 때 필요한 AI 작업 문맥을 정리해 두는 곳이다.
+`main`은 NVIDIA GPU를 사용하는 얼굴 등록·인식 서비스다. WorkGate의 Dave Face 카드에서 **UI**를 열면 얼굴 인식, 얼굴 등록, 사진 비교, 계정 관리로 이동할 수 있다. 계정 관리에는 관리자 API 토큰이 필요하다. `halo`에는 Raspberry Pi 5 + Hailo-10H 코드가 보존되어 있다.
+
+사용 방법과 배포 절차는 [운영 안내](../readme.md), 요청·응답 예시와 오류별 처리 방법은 [API 안내](../apps/api/dave_face/api-help.md)를 참고한다.
 
 ## 읽는 순서
 
-1. `README.md`
-2. `inventory.md`
-3. `memo.md`
-4. `dev_log.md`
-5. `plan.md`
-
-## 문서 역할
-
-- `inventory.md`: 저장소에 실제로 있는 구조, 엔트리포인트, 빌드/검증 명령을 기록한다.
-- `plan.md`: 앞으로 진행할 개발 계획과 우선순위만 기록한다.
-- `memo.md`: 프로토콜, 핀맵, 기본값, 디버깅 교훈 같은 참고 메모를 모은다.
-- `dev_log.md`: 날짜별 작업 이력과 `_forAI` 정리 내역을 남긴다.
-
-## 현재 스냅샷
-
-- 저장소 경로: `/home/goback/works/dave_face`
-- 대상 보드/플랫폼: Raspberry Pi 5 (8 GiB, Debian 13 aarch64) + Hailo-10H AI HAT+ 2 (PCIe `0001:01:00.0`, 장치 `/dev/h1x-0`), HailoRT 5.4.0 소스 빌드(`/opt/hailort/5.4.0`)
-- 현재 버전: 0.1.0 (루트 `package.json` · `apps/web/package.json` · `apps/api/pyproject.toml` · `dave_face.__version__` 네 곳이 같아야 한다)
-- 메인 엔트리포인트: `apps/api/run-web.sh` → gunicorn `dave_face.web:create_app()` (127.0.0.1:3011, PM2 `dave-face`, nginx `/dave-face/`)
-- 화면: `/` 인식 테스트 · `/compare` 사진 비교 · `/admin` 등록(관리자). 사람용 사용법은 루트 `readme.md`
+1. [inventory.md](inventory.md)에서 수정할 기능의 파일과 실행·검증 명령을 찾는다.
+2. [memo.md](memo.md)에서 촬영 조건, 데이터 호환성과 접근 권한을 확인한다.
+3. [dev_log.md](dev_log.md)에서 변경 경위와 이전 구현의 범위를 확인한다.
+4. [plan.md](plan.md)에서 남은 실기기 검증 항목을 확인한다.
 
 ## 유지 규칙
 
-- 계획이 아닌 참고 정보는 `plan.md`가 아니라 `memo.md`에 둔다.
-- 저장소 구조나 실행 명령이 바뀌면 `inventory.md`를 먼저 갱신한다.
-- 작업 이력은 날짜를 붙여 `dev_log.md`에만 남긴다.
-- 새 작업을 시작할 때는 `inventory.md`와 `memo.md`를 먼저 읽고, 실제 할 일은 `plan.md`에서 확인한다.
-- 모든 문서에는 제목 바로 아래에 `## 목차` 섹션을 둔다.
-- 사용자 동의 없이 git commit을 하지 않는다.
-- 사용자 동의 없이 `_forAI/` 문서를 수정하지 않는다.
+- 저장소 구조나 실행 명령이 바뀌면 `inventory.md`부터 갱신한다.
+- 참고 사항은 `memo.md`, 날짜가 있는 작업 이력은 `dev_log.md`, 앞으로 할 일은 `plan.md`에 남긴다.
+- 이 디렉터리의 문서에는 제목 바로 아래에 `## 목차`를 둔다.
+- 사용자 동의를 받은 범위에서 `_forAI/` 문서를 갱신하고 커밋한다.

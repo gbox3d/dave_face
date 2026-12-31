@@ -1,28 +1,18 @@
-// 페이지가 놓인 곳 기준 상대 경로. /dave-face/ 에서 열리면 /dave-face/api, :3011/ 에서 열리면 /api — 빌드에 아무 값도 안 박는다.
-export const API_BASE = new URL("api", document.baseURI).pathname.replace(/\/$/, "");
+// 페이지 기준 상대 경로라 /dave-face/ 아래와 API 포트 직접 접속 양쪽에서 동작한다.
+const UI_BASE = new URL("ui/", document.baseURI).pathname;
+export const LOGIN_REQUIRED = "dave-face-login-required";
 const TIMEOUT_MS = 8000;
 
-export interface Health { ok: boolean; name: string; version: string; state: string; model: string }
-export interface Face { bbox: number[]; eye_dist: number; yaw: number; roll: number; blur: number }
-export interface RecognizeReply {
-  status: string;                                   // ok | no_face
-  threshold: number;                                // 이 이상이면 일치
-  face?: Face;
-  scores?: { user_id: string; score: number }[];    // 등록된 모두, 높은 점수부터
-  match?: string | null;
-  elapsed_ms: number;   // 서버가 요청을 받아 답하기까지 (JPEG 디코드 + NPU + 비교)
-  npu_ms: number;       // 그중 NPU 호출(검출 + 임베딩)
+export interface Health { ok: boolean; version: string }
+export interface Analysis { score: number | null; threshold: number; elapsed_ms: number; gpu_ms: number }
+export interface RecognizeReply extends Analysis {
+  status: "ok" | "no_face" | "multiple_faces" | "ambiguous";
+  match: string | null;
+  introduction: string | null;
 }
-export interface EmbedReply {
-  status: string;        // ok | no_face
-  threshold: number;
-  face?: Face;
-  embedding?: number[];  // 512-D, L2 정규화 — 두 임베딩의 내적이 코사인 유사도
-  elapsed_ms: number;
-  npu_ms: number;
-}
-export interface EnrollReply { user_id: string; replaced: boolean; face: Face }
-export interface User { user_id: string; created_at: number; eye_dist: number; blur: number; yaw: number }
+export interface CompareReply extends Analysis { status: "ok"; same: boolean; score: number }
+export interface Profile { user_id: string; introduction: string }
+export interface User extends Profile { created_at: number; version: string; template_mode: "combined" | "multi_angle" }
 
 export class ApiError extends Error {
   constructor(public status: number, public body: Record<string, unknown> | null) {
@@ -30,36 +20,96 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const r = await fetch(`${API_BASE}${path}`, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT_MS), ...init });
-  const body = r.status === 204 ? null : await r.json().catch(() => null);
-  if (!r.ok) throw new ApiError(r.status, body);
-  return body as T;
+async function request(path: string, init: RequestInit = {}) {
+  const r = await fetch(UI_BASE + path, {
+    cache: "no-store", signal: AbortSignal.timeout(TIMEOUT_MS), ...init,
+    mode: "same-origin", credentials: "same-origin",
+    headers: { "X-Dave-UI": "1", ...init.headers },
+  });
+  if (r.status === 401 || r.status === 403) window.dispatchEvent(new Event(LOGIN_REQUIRED));
+  if (!r.ok) throw new ApiError(r.status, await r.json().catch(() => null));
+  return r;
 }
 
-// 준비 중(503)에도 상태 본문을 돌려준다.
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const r = await request(path, init);
+  return r.status === 204 ? null as T : r.json();
+}
+
+export async function fetchHelp(): Promise<string> {
+  const r = await request("help");
+  return r.text();
+}
+
+// 카메라를 열기 전과 사용 중에 브라우저 접근 권한과 GPU 상태를 함께 확인한다.
 export async function fetchHealth(): Promise<Health> {
-  const r = await fetch(`${API_BASE}/health`, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT_MS) });
-  return (await r.json()) as Health;
+  if (window.isSecureContext) return call<Health>("status");
+  const r = await fetch(new URL("healthz", document.baseURI), { credentials: "omit", cache: "no-store",
+    signal: AbortSignal.timeout(TIMEOUT_MS) });
+  return r.json();
 }
 
-// 프레임 한 장 → 얼굴 품질 + 등록된 모두와의 유사도.
 export const recognize = (jpeg: Blob) =>
-  call<RecognizeReply>("/recognize", { method: "POST", headers: { "content-type": "image/jpeg" }, body: jpeg });
+  call<RecognizeReply>("recognize", { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: jpeg });
 
-// 프레임 한 장 → 임베딩 (저장하지 않는다). 사진 비교 화면이 쓴다.
-export const embed = (jpeg: Blob) =>
-  call<EmbedReply>("/embed", { method: "POST", headers: { "content-type": "image/jpeg" }, body: jpeg });
-
-// 사진 한 장으로 등록 (같은 ID 는 교체).
-export function enroll(token: string, userId: string, frame: Blob): Promise<EnrollReply> {
+export function compare(reference: Blob, frame: Blob) {
   const form = new FormData();
-  form.append("user_id", userId);
+  form.append("reference", reference, "reference.jpg");
   form.append("frame", frame, "frame.jpg");
-  return call<EnrollReply>("/enroll", { method: "POST", headers: { "x-admin-token": token }, body: form });
+  return call<CompareReply>("compare", { method: "POST", body: form });
 }
 
-export const listUsers = (token: string) => call<User[]>("/users", { headers: { "x-admin-token": token } });
+export function checkFrame(frame: Blob, reference: Blob | undefined, signal: AbortSignal) {
+  const form = new FormData();
+  if (reference) {
+    form.append("reference", reference, "center.jpg");
+    form.append("frame", frame, "probe.jpg");
+  }
+  return call<{ status: string; pose?: string }>("enroll/check", {
+    method: "POST", body: reference ? form : frame,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+  });
+}
 
-export const deleteUser = (token: string, userId: string) =>
-  call<null>(`/users/${encodeURIComponent(userId)}`, { method: "DELETE", headers: { "x-admin-token": token } });
+export function checkId(user_id: string, signal: AbortSignal) {
+  return call<null>("enroll/id", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+  });
+}
+
+export function enroll(profile: Profile, frames: Blob[]) {
+  const form = new FormData();
+  form.append("user_id", profile.user_id);
+  form.append("introduction", profile.introduction);
+  frames.forEach((frame, i) => form.append("frame", frame, `frame-${i}.jpg`));
+  return call<Profile>("enroll", {
+    method: "POST", body: form, signal: AbortSignal.timeout(45000),
+  });
+}
+
+// 관리 요청에는 계정 관리 화면에서 입력받은 토큰만 사용한다.
+export function accountApi(token: string) {
+  const controller = new AbortController();
+  async function send<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const r = await fetch(new URL("api/" + path, document.baseURI), {
+      ...init, cache: "no-store", mode: "same-origin", credentials: "omit", redirect: "error",
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(TIMEOUT_MS)]),
+      headers: { Authorization: `Bearer ${token}`, ...init.headers },
+    });
+    if (!r.ok) throw new ApiError(r.status, await r.json().catch(() => null));
+    return r.status === 204 ? null as T : r.json();
+  }
+  return {
+    close: () => controller.abort(),
+    access: () => send<null>("access"),
+    users: () => send<User[]>("users"),
+    edit: (user: User, profile: Profile) => send<User>(`users/${encodeURIComponent(user.user_id)}`, {
+      method: "PATCH", body: JSON.stringify(profile),
+      headers: { "Content-Type": "application/json", "If-Match": `"${user.version}"` },
+    }),
+    remove: (user: User) => send<null>(`users/${encodeURIComponent(user.user_id)}`, {
+      method: "DELETE", headers: { "If-Match": `"${user.version}"` },
+    }),
+  };
+}

@@ -1,49 +1,46 @@
-// 테스트(Recognize)와 관리자(Admin) 페이지가 같이 쓰는 것: 안내 문구, health 폴링, 카메라 흐름, 공통 레이아웃.
-import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
-import { ApiError, type Face, type Health, fetchHealth } from "./api";
-import { captureJpeg, openCamera, stopCamera } from "./capture";
+import { type ComponentType, useEffect, useState } from "react";
+import { ApiError, type Analysis, type Health, fetchHealth, LOGIN_REQUIRED } from "./api";
+import { Icon } from "./Icons";
+import logo from "./logo.svg";
 
-export const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-export const CANCELLED = "cancelled";
-
-// 얼굴을 못 찾았을 때 안내
-export const HINT: Record<string, string> = { no_face: "얼굴이 보이지 않아요 — 카메라를 보세요" };
-
-export const faceText = (f: Face) =>
-  `눈 거리 ${f.eye_dist}px · yaw ${f.yaw} · roll ${f.roll}° · 선명도 ${f.blur}`;
+export const HINT = {
+  ambiguous: "여러 ID와 일치합니다. 관리자에게 중복 등록 여부를 확인해 달라고 요청하세요.",
+  no_face: "얼굴이 보이지 않습니다. 정면을 향한 얼굴을 화면에 맞추세요.",
+  multiple_faces: "얼굴이 여러 개 보입니다. 한 사람만 나오도록 해 주세요.",
+};
 
 export function describe(error: unknown): string {
   if (error instanceof ApiError) {
-    const body = error.body ?? {};
-    const code = typeof body.error === "string" ? body.error : "";
-    if (HINT[code]) return HINT[code];
-    switch (code) {
-      case "frame_missing": return "사진이 없습니다";
-      case "invalid_frame": return "사진 형식이 맞지 않습니다";
-      case "invalid_user_id": return "ID 는 영문 소문자·숫자·_·- 로 1~32자입니다";
-      case "unauthorized": return "관리자 토큰이 맞지 않습니다";
-      case "unavailable": case "busy": return "얼굴 인식 엔진이 준비되지 않았습니다. 잠시 후 다시 시도하세요";
+    const reference = error.body?.field === "reference";
+    switch (error.message) {
+      case "no_face": return reference ? "기준 사진에서 얼굴을 찾지 못했습니다. 기준 사진을 바꾸세요." : HINT.no_face;
+      case "multiple_faces": return reference ? "기준 사진에 여러 명이 있습니다. 기준 사진을 바꾸세요." : HINT.multiple_faces;
+      case "frame_missing": return "사진이 없습니다.";
+      case "invalid_frame": return "사진 형식이나 크기를 확인하세요.";
+      case "invalid_user_id": return "ID는 한글, 영문, 숫자, _ 또는 -로 1~32자까지 입력하세요.";
+      case "invalid_introduction": return "자기소개는 200자 이내로 입력하세요.";
+      case "user_id_taken": return "이미 사용 중인 ID입니다. 다른 ID를 입력하세요.";
+      case "unknown_user": case "profile_changed": return "계정이 변경되었거나 삭제되었습니다. 목록을 새로고침하고 다시 확인하세요.";
+      case "face_changed": return "촬영한 얼굴이 서로 일치하지 않습니다. 한 사람만 화면에 들어오도록 다시 스캔하세요.";
+      case "incomplete_scan": case "invalid_frame_count": return "확인하지 못한 방향이 있습니다. 고개를 천천히 돌려 다시 스캔하세요.";
+      case "duplicate_frame": return "같은 장면이 반복됐습니다. 카메라가 멈추지 않았는지 확인하고 다시 시작하세요.";
+      case "unavailable": case "busy": return "얼굴 인식 엔진 준비 중입니다. 잠시 후 다시 시도하세요.";
     }
-    return `요청이 실패했습니다 (HTTP ${error.status})`;
+    return `요청이 실패했습니다 (HTTP ${error.status}).`;
   }
-  if (error instanceof DOMException && error.name === "NotAllowedError") return "카메라 권한을 허용해 주세요";
-  if (error instanceof DOMException && error.name === "TimeoutError") return "서버 응답이 없습니다";
-  if (error instanceof Error && error.message === "insecure") return "카메라는 HTTPS(보안 연결) 주소에서만 열립니다";
-  if (error instanceof TypeError) return `서버와 연결이 끊겼습니다 (${error.message})`;  // fetch 네트워크 오류
+  if (error instanceof DOMException) {
+    if (error.name === "NotAllowedError") return "카메라 사용 권한을 허용하세요.";
+    if (error.name === "NotFoundError") return "카메라를 찾지 못했습니다. 카메라를 연결하거나 사진 한 장을 선택하세요.";
+    if (error.name === "NotReadableError") return "카메라를 사용할 수 없습니다. 다른 앱에서 카메라를 닫고 다시 시도하세요.";
+    if (error.name === "TimeoutError") return "서버 응답이 없습니다.";
+    return "카메라를 열지 못했습니다. 기기 연결을 확인하거나 사진을 선택하세요.";
+  }
+  if (error instanceof Error && error.message === "insecure") return "카메라를 사용하려면 HTTPS나 localhost로 접속하세요.";
+  if (error instanceof TypeError) return "서버에 연결할 수 없습니다.";
   return error instanceof Error ? error.message : String(error);
 }
 
-// iOS Safari 는 다른 화면으로 넘어가는 순간 진행 중인 요청을 끊고("Load failed") 이 페이지를 뒤로 가기 캐시에 넣는다.
-// 뒤로 돌아왔을 때 그 오류가 남아 보이지 않게, 캐시에서 되살아나면 지운다.
-export function useClearOnRestore(clear: () => void) {
-  useEffect(() => {
-    const onShow = (event: PageTransitionEvent) => { if (event.persisted) clear(); };
-    window.addEventListener("pageshow", onShow);
-    return () => window.removeEventListener("pageshow", onShow);
-  }, []);
-}
-
-export function useHealth(): Health | null {
+function useHealth() {
   const [health, setHealth] = useState<Health | null>(null);
   useEffect(() => {
     let timer = 0;
@@ -60,88 +57,90 @@ export function useHealth(): Health | null {
   return health;
 }
 
-export function useCamera() {
-  const video = useRef<HTMLVideoElement>(null);
-  const canvas = useRef<HTMLCanvasElement | null>(null);
-  const cancelled = useRef(false);
-
-  async function withCamera<T>(run: (grab: () => Promise<Blob>) => Promise<T>): Promise<T> {
-    const element = video.current!;
-    cancelled.current = false;
-    const stream = await openCamera(element);
-    try {
-      canvas.current ??= document.createElement("canvas");
-      return await run(() => {
-        if (cancelled.current) throw new Error(CANCELLED);
-        return captureJpeg(element, canvas.current!);
-      });
-    } finally {
-      stopCamera(stream, element);
-    }
+// 기존 QR을 열어도 주소와 이 탭에 이전 인증 정보를 남기지 않는다.
+function clearLegacyHash() {
+  if (new URLSearchParams(location.hash.slice(1)).has("t")) {
+    history.replaceState(null, "", location.pathname + location.search);
   }
-
-  return { video, cancelled, withCamera };
 }
+clearLegacyHash();
+try { sessionStorage.removeItem("dave-face-admin-token"); } catch { /* 탭 저장소가 차단된 경우 */ }
 
-// 응답 성능: 서버가 잰 처리 시간(elapsed_ms)·NPU 시간(npu_ms)과 폰이 잰 왕복을 프레임마다 더한다.
-// fps 는 첫 프레임 요청부터 마지막 응답까지로 잰다 — 정지한 뒤 다시 그려져도 값이 바뀌지 않는다.
-export interface Timing { frames: number; server: number; npu: number; rtt: number; started: number; last: number }
-export function newTiming(): Timing {
-  const now = performance.now();
-  return { frames: 0, server: 0, npu: 0, rtt: 0, started: now, last: now };
-}
-export const addTiming = (t: Timing, r: { elapsed_ms: number; npu_ms: number }, rtt: number): Timing =>
-  ({ ...t, frames: t.frames + 1, server: t.server + r.elapsed_ms, npu: t.npu + r.npu_ms, rtt: t.rtt + rtt,
-     last: performance.now() });
+const pages = {
+  scan: ["./", "얼굴 인식", "카메라나 사진으로 등록된 사람을 확인합니다."],
+  add: ["admin", "얼굴 등록", "ID를 입력하고 등록을 시작하면 카메라가 자동으로 촬영합니다."],
+  compare: ["compare", "사진 비교", "등록하지 않고 기준 사진과 다른 얼굴의 유사도를 확인합니다."],
+  accounts: ["accounts", "계정 관리", "ID로 계정을 찾아 정보를 수정하거나 삭제합니다."],
+  help: ["help", "API 안내", "에이전트와 앱에서 Dave Face를 연동하는 방법입니다."],
+};
+type PageName = keyof typeof pages;
+export interface PageProps { ready: boolean }
 
-export function TimingLine({ t }: { t: Timing }) {
-  if (!t.frames) return null;
-  const avg = (sum: number) => Math.round(sum / t.frames);
-  const seconds = (t.last - t.started) / 1000;
+export function Page({ page, Content }: { page: PageName; Content: ComponentType<PageProps> }) {
+  const health = useHealth();
+  const [loginRequired, setLoginRequired] = useState(false);
+
+  useEffect(() => {
+    // 세션이 만료되면 카메라를 닫고 목록과 사진을 화면에서 지운다.
+    const login = () => setLoginRequired(true);
+    const restore = (event: PageTransitionEvent) => { if (event.persisted) location.reload(); };
+    window.addEventListener(LOGIN_REQUIRED, login);
+    window.addEventListener("pageshow", restore);
+    window.addEventListener("hashchange", clearLegacyHash);
+    return () => {
+      window.removeEventListener(LOGIN_REQUIRED, login);
+      window.removeEventListener("pageshow", restore);
+      window.removeEventListener("hashchange", clearLegacyHash);
+    };
+  }, []);
+
   return (
-    <p className="timing">
-      <span>{t.frames}프레임 / {seconds.toFixed(0)}s ({(t.frames / Math.max(seconds, 0.1)).toFixed(1)} fps)</span>
-      <span>서버 {avg(t.server)} ms</span>
-      <span>NPU {avg(t.npu)} ms</span>
-      <span>왕복 {avg(t.rtt)} ms</span>
-    </p>
-  );
-}
-
-// 화면 셋을 잇는 메뉴. 상대 경로라 /dave-face/ 접두사 뒤에서도, :3011 직접에서도 맞다.
-const NAV = [["test", "./", "인식 테스트"], ["compare", "compare", "사진 비교"], ["admin", "admin", "등록 (관리자)"]] as const;
-
-export function Page({ page, eyebrow, health, children }:
-                     { page: (typeof NAV)[number][0]; eyebrow: string; health: Health | null; children: ReactNode }) {
-  const ready = health?.ok ?? false;
-  return (
-    <main className="app">
+    <>
       <header>
-        <div>
-          <p className="eyebrow">{eyebrow}</p>
-          <h1>Dave Face</h1>
+        <div className="wrap top">
+          <a className="brand" href="./"><img width="34" height="34" src={logo} alt="" />Dave Face</a>
+          <nav aria-label="주 메뉴">
+            {(["scan", "add", "compare", "accounts"] as const).map(key =>
+              <a key={key} href={pages[key][0]} aria-current={key === page ? "page" : undefined}>
+                <Icon name={key} />{pages[key][1]}
+              </a>)}
+          </nav>
+          <span className={`health ${health?.ok ? "ok" : ""}`} role="status">
+            {health?.ok ? "GPU 연결됨" : !health ? "서버 연결 중" : "GPU 사용 불가"}
+          </span>
         </div>
-        <span className={`pill ${ready ? "ok" : "wait"}`}>{health ? (ready ? "준비됨" : health.state) : "연결 중"}</span>
       </header>
-      <nav className="nav">
-        {NAV.map(([key, href, label]) => (
-          <a key={key} href={href} aria-current={key === page ? "page" : undefined}>{label}</a>
-        ))}
-      </nav>
-      {children}
-      <footer>
-        <span>보안 연결 {window.isSecureContext ? "예" : "아니요 (카메라 불가)"}</span>
-        {health && <span>v{health.version}</span>}
+      <main className="wrap">
+        <div className="heading">
+          <h1>{pages[page][1]}</h1>
+          <p>{pages[page][2]}</p>
+          {page !== "help" && !window.isSecureContext && (
+            <p className="error" role="alert">이 기능을 사용하려면 HTTPS나 localhost로 접속하세요.</p>
+          )}
+        </div>
+        {loginRequired ? (
+          <p role="alert" className="panel login-required">
+            <a href="/gate/">WorkGate</a>에서 로그인한 뒤 UI를 다시 여세요.
+          </p>
+        ) : <Content ready={window.isSecureContext && !!health?.ok} />}
+      </main>
+      <footer className="wrap">
+        <span><Icon name="shield" />얼굴 사진은 저장하지 않습니다. 등록한 얼굴의 특징값은 암호화해 보관합니다.</span>
+        <span>
+          <a href={pages.help[0]} aria-current={page === "help" ? "page" : undefined}>{pages.help[1]}</a>
+          {health && `Dave Face v${health.version}`}
+        </span>
       </footer>
-    </main>
+    </>
   );
 }
 
-export function Stage({ video, on }: { video: RefObject<HTMLVideoElement | null>; on: boolean }) {
+export function Metrics({ reply }: { reply: Analysis | null }) {
   return (
-    <section className={`camera ${on ? "on" : ""}`} aria-hidden={!on}>
-      <video ref={video} playsInline muted />
-      <div className="guide" />
-    </section>
+    <dl className="metrics">
+      <div><dt>유사도</dt><dd>{reply?.score?.toFixed(3) ?? "—"}</dd></div>
+      <div><dt>일치 기준</dt><dd>{reply?.threshold ?? "—"}</dd></div>
+      <div><dt>GPU 처리</dt><dd>{reply ? `${reply.gpu_ms} ms` : "—"}</dd></div>
+    </dl>
   );
 }

@@ -1,0 +1,136 @@
+.scanner {
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: 44px 1fr auto;
+  justify-items: center;
+  padding: 10px 20px 24px;
+  border-radius: 16px;
+  background: radial-gradient(ellipse at 50% 46%, #2b3261, #161b36 62%, #101427);
+  color: #fafaff;
+}
+.scan-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: .875rem;
+  color: #d9dfff;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.scan-top button {
+  min-height: 42px;
+  padding: 6px 10px;
+  background: transparent;
+  border-color: #898faa;
+  color: white;
+  font-size: .875rem;
+}
+.scan-top button:enabled:hover { background: #343e6a; }
+.scan-top button[aria-pressed] { border-color: transparent; color: #d9dfff; }
+.scan-top button[aria-pressed=true] { color: #66ebcc; }
+.scan-top button:focus-visible { outline-color: white; }
+.scan-circle {
+  align-self: center;
+  position: relative;
+  width: min(100%, 322px);
+  aspect-ratio: 1;
+}
+.scan-window {
+  position: absolute;
+  inset: 13.1%;
+  border-radius: 50%;
+  overflow: hidden;
+  background: radial-gradient(ellipse at 50% 46%, #383f76, #191f3e);
+  display: grid;
+  place-items: center;
+}
+.scan-window .face-guide { position: relative; top: auto; height: 102%; width: 100%; max-width: none; }
+.scan-window .face-guide > path:first-child, .scan-window .beam { display: none; }
+.scan-window video {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+}
+.scan-gauge {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: #636e9a;
+}
+.scan-gauge .captured { color: #66ebcc; }
+.scan-window > .icon { color: #66ebcc; width: 35%; height: 35%; }
+.scan-guide { text-align: center; align-self: start; margin-top: 8px; }
+.scan-guide h2 { letter-spacing: -.03em; font-size: 1.375rem; text-wrap: balance; }
+.scan-guide p { margin-top: 6px; color: #c8ceeb; text-wrap: balance; }
+.scan-steps { display: flex; flex-direction: column; gap: 24px; }
+.scan-steps ol {
+  padding: 0;
+  list-style: none;
+  margin: auto 0;
+  display: grid;
+  gap: 30px;
+}
+.scan-steps li { display: flex; gap: 14px; position: relative; color: var(--muted); }
+.scan-steps li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 46px;
+  bottom: -20px;
+  left: 17px;
+  width: 2px;
+  background: var(--line);
+}
+.step-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--bg);
+  border-radius: 50%;
+  width: 36px;
+  height: 36px;
+  font-weight: 600;
+}
+.scan-steps .done, .scan-steps .done p { color: var(--ok); }
+.scan-steps .done .step-mark { background: color-mix(in srgb, var(--ok) 10%, transparent); }
+.scan-steps .current { color: var(--text); }
+.scan-steps .current .step-mark { background: var(--button); color: white; }
+.scan-steps strong { display: block; font-size: 1.0625rem; margin: 2px 0 4px; }
+.scan-steps p { font-size: .9rem; }
+.scan-privacy { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding-top: 20px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .scan-gauge g { transition: color .22s ease-out; }
+  .turn-arrow { animation: scan-prompt .9s ease-in-out infinite alternate; }
+  .scan-light {
+    position: absolute;
+    width: 100%;
+    height: 100%;
+    border-bottom: 2px solid #a5fce8;
+    background: linear-gradient(transparent 80%, #6effdb38);
+    animation: scan-pass 2.25s ease-in-out infinite alternate;
+  }
+  @keyframes scan-prompt { from { transform: translateX(-3px); } to { transform: translateX(3px); } }
+  @keyframes scan-pass { from { transform: translateY(-95%); } to { transform: translateY(-5%); } }
+}
+@media (max-width: 760px) {
+  .scanner { padding: 8px 16px 20px; }
+  .scan-top button { gap: 3px; padding-inline: 5px; font-size: .8125rem; }
+  .scan-top button .icon { display: none; }
+  .scan-circle { width: min(100%, 35svh, 290px); }
+  .scanner[data-phase="idle"] .scan-circle { width: min(100%, 26svh, 215px); }
+  .scan-guide h2 { font-size: 1.125rem; }
+  .scan-guide p { font-size: .875rem; }
+  .scan-steps { gap: 16px; }
+  .scan-steps ol { gap: 20px; }
+  .scan-steps li:not(:last-child)::after { bottom: -12px; }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  .scan-circle { width: min(100%, 52svh); }
+  .scanner { padding-block: 4px 12px; }
+}

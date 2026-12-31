@@ -1,4 +1,4 @@
-"""WorkGate 는 /api/version 을 저장소 버전과 비교한다 — 버전 문자열 네 곳이 같아야 한다."""
+"""WorkGate가 비교하는 서비스 버전을 빌드 설정 및 잠금 파일과 맞춘다."""
 
 import json
 import tomllib
@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class VersionSyncTest(unittest.TestCase):
     def test_all_versions_match(self):
+        packages = tomllib.loads((ROOT / "apps/api/uv.lock").read_text())["package"]
         versions = {
+            "apps/api/uv.lock": next(p["version"] for p in packages if p["name"] == "dave-face"),
             "package.json": json.loads((ROOT / "package.json").read_text())["version"],
             "apps/web/package.json": json.loads((ROOT / "apps/web/package.json").read_text())["version"],
             "apps/api/pyproject.toml": tomllib.loads((ROOT / "apps/api/pyproject.toml").read_text())["project"]["version"],

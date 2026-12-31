@@ -1,9 +1,9 @@
 {
   "name": "dave-face-web",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "dave_face 얼굴 인식 테스트 페이지(index.html) + 관리자(admin.html) — React + Vite. 빌드 산출물(dist)은 apps/api 가 / 와 /admin 에서 서빙한다.",
+  "description": "Dave Face 얼굴 인식·등록·사진 비교 웹 화면",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

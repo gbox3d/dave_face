@@ -1,68 +1,54 @@
-# Inventory
+# Dave Face 저장소 안내
 
 ## 목차
 
-- [Repository](#repository)
-- [Top-level structure](#top-level-structure)
-- [Entrypoints and key modules](#entrypoints-and-key-modules)
-- [Build and validation commands](#build-and-validation-commands)
-- [Tests](#tests)
-- [Notes](#notes)
+- [실행 구조](#실행-구조)
+- [작업별 파일](#작업별-파일)
+- [준비와 실행](#준비와-실행)
+- [변경 후 검증](#변경-후-검증)
 
-## Repository
+## 실행 구조
 
-- Name: `dave_face`
-- Path: `/home/goback/works/dave_face`
-- Summary: Pi 5 + Hailo-10H 얼굴 인식 데모 모노레포. SCRFD-10G 검출(5점) → 112×112 Umeyama 정렬 → ArcFace MobileFaceNet 512-D → 코사인 유사도. 사진 한 장으로 등록하고, 프레임마다 유사도와 처리 시간(NPU·서버·왕복)을 보여 준다. 인증·보안 기능은 의도적으로 없다.
+`main`은 NVIDIA GPU에서 동작한다. 브라우저가 nginx의 `/dave-face/`로 접속하면 요청이 `127.0.0.1:3013`으로 전달된다. PM2 앱 `dave-face`가 [run-web.sh](../apps/api/run-web.sh)를 실행한다. Gunicorn 워커 하나에서 Flask `create_app()`이 요청을 받고 `InferenceEngine`의 전용 스레드가 두 ONNX 모델을 공유한다.
 
-## Top-level structure
+기존 Raspberry Pi 5 + Hailo-10H 구현은 `halo` 브랜치에, Jetson 구현은 `jetson` 브랜치에 있다.
 
-| 경로 | 내용 |
+## 작업별 파일
+
+| 작업 | 먼저 확인할 파일 |
 |---|---|
-| `apps/api/` | Python 3.13 백엔드 (Flask + gunicorn, HailoRT InferModel API). `pyproject.toml`, `run-web.sh`, `.venv/`(uv, git 제외) |
-| `apps/api/dave_face/` | `npu.py` · `scrfd.py` · `pipeline.py` · `db.py` · `web.py` · `__init__.py`(버전) |
-| `apps/api/tests/` | unittest (NPU 를 열지 않음) + `faces.py`(가짜 관측 생성) |
-| `apps/web/` | React 19 + Vite 8 + TS 7. 엔트리 3개: `index.html`(인식 테스트) · `compare.html`(사진 비교) · `admin.html`(등록) |
-| `apps/web/src/` | `Recognize.tsx` · `Compare.tsx` · `Admin.tsx` · `flow.tsx`(공용: 카메라·메뉴·시간·안내) · `api.ts` · `capture.ts` · `Qr.tsx` · `main.tsx`/`compare-main.tsx`/`admin-main.tsx` · `styles.css` |
-| `models/5.4.0/` | `SHA256SUMS` 만 추적. HEF 는 `scripts/fetch-hef.sh` 로 받는다 |
-| `scripts/` | `setup-venv.sh`(uv) · `fetch-hef.sh` · `bench-npu.py` · `print-qr.py` |
-| `deploy/` | `ecosystem.config.cjs`(PM2) · `nginx-dave-face.conf` · `workgate.json` |
-| `localfiles/` | git 제외: `dave_face.db`, `admin-token`(0600), `qr/cards.pdf`, `logs/`, `samples/`, `verification/`(실측 기록) |
-| `readme.md` | 사람용 사용법·운영 문서 |
+| 화면 경로·공통 메뉴·API 호출 | [vite.config.ts](../apps/web/vite.config.ts), [flow.tsx](../apps/web/src/flow.tsx), [api.ts](../apps/web/src/api.ts) |
+| 얼굴 등록 `/admin` | [Admin.tsx](../apps/web/src/Admin.tsx), [scan.ts](../apps/web/src/scan.ts), [ScanView.tsx](../apps/web/src/ScanView.tsx), [capture.ts](../apps/web/src/capture.ts) |
+| 얼굴 인식 `/`과 사진 비교 `/compare` | [Recognize.tsx](../apps/web/src/Recognize.tsx), [Compare.tsx](../apps/web/src/Compare.tsx), [Camera.tsx](../apps/web/src/Camera.tsx) |
+| 계정 관리 `/accounts` | [Accounts.tsx](../apps/web/src/Accounts.tsx), [ProfileFields.tsx](../apps/web/src/ProfileFields.tsx) |
+| 요청 인증·등록 검증·응답 | [web.py](../apps/api/dave_face/web.py) |
+| GPU 추론·얼굴 정렬·촬영 방향 | [gpu.py](../apps/api/dave_face/gpu.py), [pipeline.py](../apps/api/dave_face/pipeline.py) |
+| 암호화·저장·등록자 대조 | [db.py](../apps/api/dave_face/db.py) |
+| 브라우저 `/help`와 에이전트 `GET /api/help` | 두 화면의 공통 원본 [api-help.md](../apps/api/dave_face/api-help.md) |
+| PM2·프록시·WorkGate | [ecosystem.config.cjs](../deploy/ecosystem.config.cjs), [nginx-dave-face.conf](../deploy/nginx-dave-face.conf), [workgate.json](../deploy/workgate.json) |
 
-## Entrypoints and key modules
+## 준비와 실행
 
-- 서버: `apps/api/run-web.sh` → `gunicorn --workers 1 --threads 4 'dave_face.web:create_app()'` (127.0.0.1:`${DAVE_FACE_PORT:-3011}`, `--preload` 금지, `HAILORT_LOGGER_PATH` 기본 `localfiles/logs`).
-- `web.py`: `InferenceEngine`(워커 스레드 하나가 SDK·NPU 를 쥐고 프레임을 하나씩 처리, 상태 loading/ready/busy/error/stopped), `create_app(engine, store, token)`.
-  - 페이지: `GET /`, `/compare`, `/admin` (끝에 `/` 를 붙이면 404), `/assets/<name>`.
-  - API: `GET /api/health`, `/api/version` · `POST /api/recognize`(JPEG → 등록된 모두와 유사도) · `POST /api/embed`(JPEG → 512-D, 저장 없음) · `POST /api/enroll`(관리자, multipart `user_id`+`frame`) · `GET /api/users` · `DELETE /api/users/<id>`.
-- `npu.py`: `FaceNPU` = VDevice 1 + InferModel 2 (UINT8 입출력, 호스트 역양자화). `hailo_platform` 을 import 하는 유일한 모듈 — 다른 NPU 로 옮길 때 바꿀 곳은 여기와 모델 파일뿐.
-- `pipeline.py`: `FacePipeline.analyze(bgr)` → `Obs`(bbox, kps, eye_dist, roll, yaw, blur, emb, npu_ms) | `Reject("no_face")`. 크기·선명도·자세는 재기만 하고 거르지 않는다.
-- `scrfd.py`: letterbox 640, 헤드 (H,C) 매칭, 앵커 디코드, NMS.
-- `db.py`: sqlite `users(user_id, created_at, embedding, eye_dist, blur, yaw)` — 사용자당 임베딩 하나, `admin_token()`.
-- 웹: `api.ts`(상대 경로 API), `capture.ts`(getUserMedia + JPEG 긴 변 1280 q0.85), `flow.tsx`(useCamera, useHealth, Page 메뉴, Timing, useClearOnRestore).
-
-## Build and validation commands
+저장소 루트에서 실행한다. Linux, CUDA 13 호환 GPU와 드라이버, `uv`, Node.js 24, pnpm 11이 필요하다.
 
 ```bash
-bash scripts/setup-venv.sh        # uv venv + hailort 5.4.0 wheel(--no-deps) + gunicorn + segno
-bash scripts/fetch-hef.sh         # HEF 받기 + SHA-256 검증
-pnpm install && pnpm build        # apps/web/dist
-pnpm test                         # tsc --noEmit + vite build + API unittest
-env -i HOME=$HOME USER=$USER LANG=$LANG PATH=$NVM_BIN:/usr/bin:/bin pm2 start deploy/ecosystem.config.cjs --only dave-face
-pm2 restart dave-face             # API 코드 변경 반영 (웹 dist 변경은 재시작 없이 반영)
-curl -s 127.0.0.1:3011/api/health
-apps/api/.venv/bin/python scripts/print-qr.py   # 접속 QR 카드 PDF → LAN IPP 프린터
+bash scripts/setup-venv.sh
+pnpm install --frozen-lockfile
+pnpm test
 ```
 
-## Tests
+`pnpm test`는 TypeScript 검사와 Vite 빌드 후 GPU 없이 Python 테스트를 실행한다. 빌드 결과가 `apps/web/dist/`에 반영된다. API 코드만 검사할 때는 `pnpm test:api`를 쓴다.
 
-- `pnpm test` 통과 (2026-10-27): API unittest 44건(`test_scrfd`, `test_pipeline`, `test_db`, `test_engine`, `test_web`, `test_version_sync`) + tsc + vite build. NPU 를 여는 테스트는 없다 (StubEngine·FakeNPU 주입).
-- 실제 NPU 확인은 수동: 서비스가 뜬 상태에서 `/api/embed`·`/api/recognize` 에 샘플 JPEG(`localfiles/samples/public`)를 보내거나, `pm2 stop dave-face` 후 `scripts/bench-npu.py`.
-- 폰 화면은 자동 테스트가 없다 — iPhone Safari 에서 수동 확인.
+```bash
+bash scripts/fetch-onnx.sh
+apps/api/run-web.sh
+```
 
-## Notes
+두 번째 명령은 포그라운드에서 서버를 실행한다. PM2가 이미 같은 포트를 사용하면 [운영 안내](../readme.md)에 따라 해당 앱만 재시작한다. 시작할 때 [SHA256SUMS](../models/onnx/SHA256SUMS)로 모델 파일을 검증한다.
 
-- Python 의존성은 uv 로만, venv 는 `/usr/bin/python3` + `--system-site-packages`(시스템 cv2·numpy·Pillow·Flask). PATH 의 `python3` 는 다른 venv(3.11)라 쓰지 않는다.
-- 웹은 빌드에 호스트 값을 박지 않는다(`base: "./"`, API 는 `new URL("api", document.baseURI)`). 그래서 nginx 접두사 뒤와 :3011 직접 둘 다 동작한다.
-- 버전 문자열 4곳은 `test_version_sync` 가 지킨다.
+## 변경 후 검증
+
+- [테스트](../apps/api/tests/)에서 인식·등록 API는 `test_web.py`, 저장과 계정 수정은 `test_db.py`, 판정과 GPU 입력은 `test_pipeline.py`와 `test_gpu.py`, 추론 대기는 `test_engine.py`를 확인한다.
+- 버전을 바꾸면 루트와 웹의 `package.json`, API의 `pyproject.toml`과 `dave_face.__version__`을 맞추고 `apps/api`에서 `uv lock`을 실행한다. `test_version_sync.py`가 `uv.lock`까지 다섯 곳의 버전을 대조한다.
+- 실행 후 `curl -fsS http://127.0.0.1:3013/healthz`로 준비 상태와 버전을 확인한다. nginx를 거친 `/dave-face/healthz`와 WorkGate 카드의 상태도 확인한다.
+- 실제 GPU 등록·인식은 [bench-gpu.py](../scripts/bench-gpu.py)로 임시 DB에서 검사한다. 동의받은 입력 18장과 다른 사람의 사진을 쓰는 명령은 [운영 안내](../readme.md)에 있다.

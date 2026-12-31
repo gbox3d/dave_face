@@ -1,89 +1,70 @@
-// 테스트 페이지: 카메라 프레임마다 등록된 모든 사람과의 유사도·문턱·얼굴 값·처리 시간을 그대로 보여 준다.
-// 세션도, 동작 지시도 없다 — 인식 성능을 눈으로 보는 화면이다.
-import { useState } from "react";
-import { ApiError, type RecognizeReply, recognize } from "./api";
-import { CANCELLED, HINT, Page, Stage, TimingLine, type Timing, addTiming, describe, faceText, newTiming, useCamera,
-         useClearOnRestore, useHealth, wait } from "./flow";
+import { useEffect, useRef, useState } from "react";
+import { type RecognizeReply, recognize } from "./api";
+import { Camera } from "./Camera";
+import { type PageProps, HINT, Metrics } from "./flow";
+import { Icon } from "./Icons";
 
-export function Recognize() {
-  const health = useHealth();
-  const [running, setRunning] = useState(false);
+export function Recognize({ ready, targetId }: PageProps & { targetId?: string }) {
+  const [photo, setPhoto] = useState<Blob | null>(null);
   const [reply, setReply] = useState<RecognizeReply | null>(null);
-  const [timing, setTiming] = useState<Timing | null>(null);
-  const [error, setError] = useState("");
-  const { video, cancelled, withCamera } = useCamera();
-  useClearOnRestore(() => setError(""));
+  const [pending, setPending] = useState(false);
+  const result = useRef<HTMLElement>(null);
 
-  async function start() {
-    setError("");
-    setReply(null);
-    setTiming(null);
-    setRunning(true);
+  useEffect(() => {
+    if (photo && reply) result.current?.scrollIntoView({ block: "nearest" });
+  }, [photo, reply]);
+
+  async function identify(frame: Blob, signal?: AbortSignal) {
+    if (!signal) setPending(true);
     try {
-      await withCamera(async (grab) => {
-        let t = newTiming();
-        for (;;) {  // 정지를 누르면 grab() 이 CANCELLED 를 던져 빠져나온다
-          const jpeg = await grab();
-          const sent = performance.now();
-          let r: RecognizeReply;
-          try {
-            r = await recognize(jpeg);
-          } catch (e) {
-            if (e instanceof ApiError && e.status === 503) { await wait(200); continue; }
-            throw e;
-          }
-          t = addTiming(t, r, performance.now() - sent);
-          setTiming(t);
-          setReply(r);
-        }
-      });
-    } catch (e) {
-      if (!(e instanceof Error && e.message === CANCELLED)) setError(describe(e));
+      const next = await recognize(frame);
+      if (signal?.aborted) return;
+      // 다른 등록자의 이름, 소개, 그 사람과의 유사도는 확인 결과에서 제외한다.
+      setReply(targetId && next.match !== targetId
+        ? { ...next, match: null, introduction: null, score: null } : next);
     } finally {
-      setRunning(false);
+      if (!signal) setPending(false);
     }
   }
 
-  const face = reply?.status === "ok";
-  const tone = !reply || !face ? "" : reply.match ? "ok" : "fail";
+  const notFound = reply?.status === "ok" && !reply.match;
+  let title = targetId ? "확인할 사진을 준비하세요" : "인식 대기 중";
+  let detail = targetId ? "새로 촬영하거나 다른 사진을 선택하세요." : "카메라로 인식을 시작하거나 사진을 선택하세요.";
+  if (pending) {
+    title = "얼굴 확인 중";
+    detail = "등록된 얼굴과 비교하고 있습니다.";
+  } else if (reply?.match) {
+    title = targetId ? "등록한 얼굴과 일치합니다" : reply.match;
+    detail = reply.introduction ?? "";
+  } else if (reply && reply.status !== "ok") {
+    title = "얼굴 확인 필요";
+    detail = HINT[reply.status];
+  } else if (notFound) {
+    title = targetId ? "얼굴이 일치하지 않습니다" : "일치하는 사람 없음";
+    detail = targetId ? "선택한 ID를 확인하고 다시 촬영하세요." : "등록된 얼굴과 일치하지 않습니다.";
+  }
+
   return (
-    <Page page="test" eyebrow="얼굴 인식 테스트" health={health}>
-      <Stage video={video} on={running} />
+    <div className="workspace">
+      <Camera disabled={!ready} startLabel={targetId ? "카메라 켜기" : "인식 시작"} photo={photo}
+              onLive={targetId ? undefined : identify} captureLabel="촬영 후 확인"
+              onPhoto={frame => { setPhoto(frame); return identify(frame); }}
+              clear={() => { setReply(null); setPhoto(null); }} />
 
-      <section className="panel">
-        {running
-          ? <button type="button" className="ghost" onClick={() => { cancelled.current = true; }}>정지</button>
-          : <button type="button" className="big" disabled={!health?.ok} onClick={start}>인식 시작</button>}
-        {!running && (
-          <p className="note">
-            카메라 프레임마다 등록된 모든 얼굴과의 유사도(코사인)를 보여 줍니다. 문턱 이상이면 일치.
-            등록은 "등록 (관리자)" 화면에서 사진 한 장으로 합니다. 등록 없이 두 얼굴만 비교하려면 "사진 비교".
-          </p>
-        )}
-        {error && <p className="admin-error" role="alert">{error}</p>}
+      <section ref={result} className="panel result">
+        <h2>{targetId ? "등록한 얼굴 확인" : "인식 결과"}</h2>
+        <div className="result-body" role="status" aria-atomic="true">
+          <div className={`avatar ${reply?.match ? "found" : notFound ? "missed" : ""}`}>
+            <Icon name={reply?.match ? "check" : notFound ? "close" : targetId ? "scan" : "user"} />
+          </div>
+          <h3>{title}</h3>
+          {targetId && <strong className="target-id"><small>확인 대상</small> {targetId}</strong>}
+          {detail && <p className={reply?.match ? "introduction" : undefined}>{detail}</p>}
+          {!targetId && !pending && (!reply || notFound) &&
+            <a className="register-link" href="admin"><Icon name="add" />새 얼굴 등록</a>}
+        </div>
+        <Metrics reply={reply} />
       </section>
-
-      {reply && (
-        <section className={`panel result ${tone}`} aria-live="polite">
-          <h2>{face ? (reply.match ? `일치 · ${reply.match}` : "일치하는 사람 없음") : (HINT[reply.status] ?? reply.status)}</h2>
-          {reply.scores && reply.scores.length === 0 && <p>등록된 얼굴이 없습니다 — 등록 화면에서 먼저 등록하세요.</p>}
-          {reply.scores && reply.scores.length > 0 && (
-            <table className="scores">
-              <tbody>
-                {reply.scores.map((s) => (
-                  <tr key={s.user_id} className={s.score >= reply.threshold ? "hit" : ""}>
-                    <td>{s.user_id}</td>
-                    <td><div className="bar"><div style={{ width: `${Math.min(100, Math.max(0, s.score) * 100)}%` }} /></div></td>
-                    <td className="num">{s.score.toFixed(3)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-          <p className="meta">문턱 {reply.threshold}{reply.face && ` · ${faceText(reply.face)}`}</p>
-          {timing && <TimingLine t={timing} />}
-        </section>
-      )}
-    </Page>
+    </div>
   );
 }

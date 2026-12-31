@@ -1,15 +1,15 @@
-"""얼굴 인식 테스트 REST API 와 React 페이지(apps/web/dist — / 테스트, /compare 사진 비교, /admin 관리자) 서빙.
-
-NPU 모델 둘은 워커 스레드 하나가 쥔다. 인증·세션·시도 제한은 없다 — 유사도를 그대로 보여 주는 테스트 도구다.
-"""
+"""Dave Face REST API와 웹 페이지. GPU 추론은 전용 워커 스레드에서 실행한다."""
 
 from __future__ import annotations
 
 import atexit
 from concurrent.futures import Future, TimeoutError
 from contextlib import contextmanager
+from hashlib import sha256
 import hmac
+from http.client import HTTPConnection, HTTPException as HTTPClientError
 from io import BytesIO
+import json
 import logging
 from pathlib import Path
 from queue import Queue
@@ -19,25 +19,32 @@ import time
 
 import cv2
 import numpy as np
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Request, jsonify, request, send_from_directory
 from PIL import Image, UnidentifiedImageError
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from . import __version__
-from .db import Store, admin_token
-from .pipeline import Reject
+from .db import AmbiguousMatch, ProfileChanged, Store, UserIdTaken, admin_token, renew_admin_token
+from .gpu import MODEL, FaceGPU
+from .pipeline import SCAN_POSES, FacePipeline, Reject, relative_pose
 
 LOG = logging.getLogger(__name__)
 NAME = "dave-face"
-MODEL = "scrfd_10g+arcface_mobilefacenet"
 ROOT = Path(__file__).resolve().parents[3]
 LOCALFILES = ROOT / "localfiles"
 WEB_DIST = ROOT / "apps" / "web" / "dist"
-MAX_REQUEST_BYTES = 12 * 1024 * 1024
+MAX_REQUEST_BYTES = 3 * 1024 * 1024
 MAX_FRAME_BYTES = 1024 * 1024
+SCAN_FRAMES = 18
 FRAME_SIDE = (240, 1920)          # JPEG 긴 변 허용 범위 (px). 짧은 변은 최소 120
-MATCH_THRESHOLD = 0.5             # 코사인 유사도가 이 이상이면 '일치' — 보정 전 초기값이라 화면에 그대로 보여 준다
-_USER_ID = re.compile(r"[a-z0-9_-]{1,32}")
+MATCH_THRESHOLD = 0.5             # 등록 검사·사진 비교의 코사인 유사도와 등록자 판정 점수의 초기 기준
+_USER_ID = re.compile(r"[가-힣A-Za-z0-9_-]{1,32}")
+
+
+class MemoryRequest(Request):
+    # Werkzeug의 기본 업로드 스트림은 큰 파일을 디스크로 옮긴다. 본문은 3 MiB로 제한한다.
+    def _get_file_stream(self, total_content_length, content_type, filename=None, content_length=None):
+        return BytesIO()
 
 
 class ApiError(Exception):
@@ -48,11 +55,7 @@ class ApiError(Exception):
 
 @contextmanager
 def _open_default_session():
-    # SDK import 와 장치 초기화는 모두 추론 스레드에서 한다.
-    from .npu import FaceNPU
-    from .pipeline import FacePipeline
-    with FaceNPU() as npu:
-        yield FacePipeline(npu)
+    yield FacePipeline(FaceGPU())
 
 
 class InferenceEngine:
@@ -128,10 +131,12 @@ class InferenceEngine:
                         future.set_exception(failure)
                     else:
                         future.set_result(result)
+                    # 다음 작업을 기다리는 동안 마지막 원본과 특징값을 유지하지 않는다.
+                    del job, frame, future, result, failure
                     if closed:
                         break
         except Exception as error:
-            LOG.error("NPU initialization/shutdown failed (%s)", type(error).__name__)
+            LOG.error("GPU initialization/shutdown failed (%s)", type(error).__name__)
             with self._lock:
                 self._state = "stopped" if self._closed else "error"
 
@@ -159,28 +164,87 @@ def _user_id(value):
     return value
 
 
-def _face(result):
-    """Obs -> 화면에 보여 줄 얼굴 값 (보여 주기만 한다)."""
-    return {"bbox": [round(float(v)) for v in result.bbox], "eye_dist": round(result.eye_dist, 1),
-            "yaw": round(result.yaw, 3), "roll": round(result.roll, 1), "blur": round(result.blur)}
+def _introduction(value):
+    if not isinstance(value, str) or len(value.strip()) > 200 or re.search(r"[\x00\ud800-\udfff]", value):
+        raise ApiError(422, {"error": "invalid_introduction"})
+    return value.strip()
+
+
+def _expected_version():
+    header = request.headers.get("If-Match")
+    if header is None:
+        return None
+    if not re.fullmatch(r'"[0-9a-f]{24}"', header):
+        raise ProfileChanged
+    return header[1:-1]
+
+
+def _workgate_session():
+    # 인증 여부만 확인한다. WorkGate는 미인증일 때도 HTTP 200을 반환한다.
+    cookie = request.cookies.get("wg_token", "")
+    if not re.fullmatch(r"[A-Za-z0-9._~-]{16,256}", cookie):
+        return False
+    gate = HTTPConnection("127.0.0.1", 3008, timeout=2)
+    try:
+        gate.request("GET", "/api/auth", headers={"Cookie": "wg_token=" + cookie})
+        reply = gate.getresponse()
+        status = json.loads(reply.read(1024)) if reply.status == 200 else None
+        return isinstance(status, dict) and status.get("authenticated") is True
+    except (OSError, HTTPClientError, ValueError):
+        return False
+    finally:
+        gate.close()
+
+
+def _require_ui():
+    # Host와 실제 연결을 함께 확인한다. HTTPS 터널도 이 호스트에서 nginx로 접속한다.
+    headers = request.headers
+    host = request.host.lower()
+    local = (request.remote_addr in ("127.0.0.1", "::1")
+             and re.fullmatch(r"(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?", host)
+             and headers.get("X-Real-IP", request.remote_addr) in ("127.0.0.1", "::1")
+             and "CF-Connecting-IP" not in headers and "CF-Ray" not in headers)
+    # 일부 LAN 브라우저는 평문 HTTP에서 Fetch Metadata를 생략한다. 세션이 있는 문서 열람만 허용한다.
+    site = headers.get("Sec-Fetch-Site")
+    guide = not local and request.path == "/ui/help" and site is None
+    if (headers.get("X-Dave-UI") != "1"
+            or (site != "same-origin" and not guide)
+            or headers.get("Origin") not in (None, f"https://{host}", f"http://{host}")):
+        raise ApiError(403, {"error": "same_origin_required"})
+    if not local and (headers.get("X-Forwarded-Prefix") != "/dave-face" or not _workgate_session()):
+        raise ApiError(403, {"error": "workgate_session_required"})
 
 
 def create_app(engine=None, store=None, token=None):
     app = Flask(__name__, static_folder=None)
-    app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
+    app.request_class = MemoryRequest
+    app.config.update(MAX_CONTENT_LENGTH=MAX_REQUEST_BYTES, MAX_FORM_PARTS=SCAN_FRAMES + 2)
     app.json.ensure_ascii = False
+    if store is None or token is None:
+        LOCALFILES.mkdir(mode=0o700, exist_ok=True)
+    if store is None:
+        store = Store(LOCALFILES / "auraface-v1.db", Path.home() / ".config/dave-face/template.key")
+    token_file = LOCALFILES / "admin-token" if token is None else None
+    if token_file is not None:
+        token = admin_token(token_file)
+    token_lock = Lock()
     if engine is None:
         engine = InferenceEngine()
         atexit.register(engine.close)
-    if store is None or token is None:
-        LOCALFILES.mkdir(mode=0o700, exist_ok=True)
-    store = store or Store(LOCALFILES / "dave_face.db")
-    token = token or admin_token(LOCALFILES / "admin-token")
     app.extensions["inference_engine"] = engine
 
-    def require_admin():
-        # 빈 토큰이면 헤더 없는 요청과 같아지므로 무조건 거부한다 (fail closed).
-        if not token or not hmac.compare_digest(request.headers.get("X-Admin-Token", "").encode(), token.encode()):
+    @app.before_request
+    def require_access():
+        if request.path.startswith("/ui/"):
+            return _require_ui()
+        if not request.path.startswith("/api/"):
+            return
+        auth = request.headers.get("Authorization")
+        supplied = request.headers.get("X-Admin-Token", "")
+        if auth is not None:
+            scheme, _, value = auth.partition(" ")
+            supplied = value.strip() if scheme.lower() == "bearer" and not supplied else ""
+        if not token or not hmac.compare_digest(supplied.encode(), token.encode()):
             raise ApiError(401, {"error": "unauthorized"})
 
     def page(name):
@@ -191,8 +255,15 @@ def create_app(engine=None, store=None, token=None):
     @app.after_request
     def response_headers(response):
         response.headers["X-Content-Type-Options"] = "nosniff"
-        if request.path.startswith("/api/"):
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; "
+            "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        )
+        if request.path.startswith(("/api/", "/ui/")) or request.path == "/healthz":
             response.headers["Cache-Control"] = "no-store"
+        if response.status_code == 401:
+            response.headers["WWW-Authenticate"] = 'Bearer realm="dave-face"'
         return response
 
     @app.get("/")
@@ -204,6 +275,10 @@ def create_app(engine=None, store=None, token=None):
     def admin():
         return page("admin.html")
 
+    @app.get("/accounts")
+    def accounts():
+        return page("accounts.html")
+
     @app.get("/compare")
     def compare():
         return page("compare.html")
@@ -211,6 +286,22 @@ def create_app(engine=None, store=None, token=None):
     @app.get("/assets/<path:name>")
     def assets(name):
         return send_from_directory(WEB_DIST / "assets", name)
+
+    @app.get("/help")
+    def help_page():
+        return page("help.html")
+
+    @app.get("/healthz")
+    @app.get("/ui/status")
+    def healthz():
+        ok = engine.status()["state"] in ("ready", "busy")
+        return jsonify(ok=ok, version=__version__), 200 if ok or request.path == "/ui/status" else 503
+
+    @app.get("/api/help")
+    @app.get("/ui/help")
+    def api_help():
+        guide = Path(__file__).with_name("api-help.md").read_text(encoding="utf-8")
+        return app.response_class(guide, mimetype="text/markdown")
 
     @app.get("/api/health")
     def health():
@@ -222,67 +313,198 @@ def create_app(engine=None, store=None, token=None):
     def version():
         return jsonify({"name": NAME, "version": __version__})
 
-    @app.post("/api/enroll")
-    def enroll():
-        """관리자. multipart user_id + frame(JPEG 한 장) — 얼굴만 보이면 등록한다. 같은 ID 는 교체."""
-        require_admin()
-        user_id = _user_id(request.form.get("user_id"))
-        file = request.files.get("frame")
-        if file is None:
-            raise ApiError(422, {"error": "frame_missing"})
-        result = engine.analyze(decode_jpeg(file.read(MAX_FRAME_BYTES + 1)))
+    @app.get("/api/access")
+    def access():
+        return "", 204
+
+    @app.post("/api/token/reset")
+    def reset_token():
+        nonlocal token
+        # WorkGate는 같은 호스트의 포트로 직접 호출한 뒤 새 값을 파일에서 읽는다.
+        if (token_file is None or request.remote_addr not in ("127.0.0.1", "::1")
+                or "X-Forwarded-Prefix" in request.headers or "Authorization" not in request.headers):
+            raise ApiError(403, {"error": "local_bearer_required"})
+        if request.get_json(silent=True) != {}:
+            raise ApiError(400, {"error": "empty_json_required"})
+        with token_lock:
+            require_access()  # 동시에 들어온 갱신 요청은 이전 토큰을 다시 쓰지 못한다.
+            token = renew_admin_token(token_file)
+        return "", 204
+
+    def analyze_jpeg():
+        if request.mimetype != "image/jpeg":
+            raise ApiError(415, {"error": "use Content-Type: image/jpeg"})
+        return engine.analyze(decode_jpeg(request.get_data(cache=False)))
+
+    def analyze_file(file):
+        return engine.analyze(decode_jpeg(file.read(MAX_FRAME_BYTES + 1)))
+
+    def scan_pose(result, reference=None):
         if isinstance(result, Reject):
-            raise ApiError(422, {"error": result.reason})
-        replaced = store.replace_user(user_id, result, time.time())
-        return jsonify({"user_id": user_id, "replaced": replaced, "face": _face(result)})
+            return result.reason, None
+        if result.guide != "ready":
+            return result.guide, None
+        if reference is None:
+            return "ready", result.pose
+        if float(reference.emb @ result.emb) < MATCH_THRESHOLD:
+            return "face_changed", None
+        return "ready", relative_pose(reference, result)
+
+    def available_id(value):
+        user_id = _user_id(value)
+        if store.has_user(user_id):
+            raise UserIdTaken
+        return user_id
+
+    @app.post("/api/enroll/id")
+    @app.post("/ui/enroll/id")
+    def enroll_id():
+        data = request.get_json(silent=True)
+        available_id(data.get("user_id") if isinstance(data, dict) else None)
+        return "", 204
+
+    @app.post("/api/enroll/check")
+    @app.post("/ui/enroll/check")
+    def enroll_check():
+        reference = None
+        if request.mimetype == "multipart/form-data":
+            for field in ("reference", "frame"):
+                if field not in request.files:
+                    raise ApiError(422, {"error": "frame_missing", "field": field})
+            if len(list(request.files.items(multi=True))) != 2:
+                raise ApiError(422, {"error": "invalid_frame_count"})
+            reference = analyze_file(request.files["reference"])
+            status, pose = scan_pose(reference)
+            if status != "ready":
+                return jsonify(status=status)
+            if pose != "center":
+                return jsonify(status="face_forward")
+            result = analyze_file(request.files["frame"])
+        else:
+            result = analyze_jpeg()
+        status, pose = scan_pose(result, reference)
+        return jsonify(status=status, pose=pose) if status == "ready" else jsonify(status=status)
+
+    def analyze_scan(frames):
+        # 첫 정면만 기준으로 삼는다. 대각선도 좌우 촬영에 포함하며 같은 방향의 연속 촬영을 허용한다.
+        vectors, center, left, right = [], [], [], []
+        reference = None
+        for frame in frames:
+            result = analyze_file(frame)
+            status, pose = scan_pose(result, reference)
+            if status != "ready":
+                raise ApiError(422, {"error": status, "field": "frame"})
+            if reference is None:
+                if pose != "center":
+                    raise ApiError(422, {"error": "incomplete_scan"})
+                reference = result
+            if pose == "center":
+                center.append(result.emb)
+            elif pose in ("left", "up_left", "down_left"):
+                left.append(result.emb)
+            elif pose in ("right", "up_right", "down_right"):
+                right.append(result.emb)
+            elif pose not in SCAN_POSES:
+                raise ApiError(422, {"error": "incomplete_scan"})
+            vectors.append(result.emb)
+        if len(center) < 2 or len(left) < 3 or len(right) < 3:
+            raise ApiError(422, {"error": "incomplete_scan"})
+        # 전체 평균은 원본 18장에 같은 가중치를 준다. 위·아래 장면은 전체 평균에만 포함된다.
+        means = np.stack([np.mean(group, axis=0) for group in (vectors, center, left, right)])
+        return means / np.linalg.norm(means, axis=1, keepdims=True)
+
+    @app.post("/api/enroll")
+    @app.post("/ui/enroll")
+    def enroll():
+        frames = request.files.getlist("frame")
+        if not frames and request.mimetype != "image/jpeg":
+            raise ApiError(422, {"error": "frame_missing", "field": "frame"})
+        if len(frames) != SCAN_FRAMES:
+            raise ApiError(422, {"error": "invalid_frame_count"})
+        user_id = available_id(request.form.get("user_id"))
+        introduction = _introduction(request.form.get("introduction", ""))
+
+        # MemoryRequest의 메모리 버퍼만 읽고, 같은 JPEG의 재사용 여부는 이 요청 안에서만 확인한다.
+        if len({sha256(frame.stream.getbuffer()).digest() for frame in frames}) != SCAN_FRAMES:
+            raise ApiError(422, {"error": "duplicate_frame"})
+        templates = analyze_scan(frames)
+        if not store.create_user(user_id, introduction, templates, time.time()):
+            raise UserIdTaken
+        return jsonify(user_id=user_id, introduction=introduction, replaced=False)
 
     @app.get("/api/users")
     def users():
-        require_admin()
         return jsonify(store.list_users())
+
+    @app.patch("/api/users/<user_id>")
+    def update_user(user_id):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not data or data.keys() - {"user_id", "introduction"}:
+            raise ApiError(422, {"error": "invalid_update"})
+        updated = store.update_user(
+            _user_id(user_id),
+            new_id=_user_id(data["user_id"]) if "user_id" in data else None,
+            introduction=_introduction(data["introduction"]) if "introduction" in data else None,
+            expected_version=_expected_version(),
+        )
+        if updated is None:
+            raise ApiError(404, {"error": "unknown_user"})
+        return jsonify(updated)
 
     @app.delete("/api/users/<user_id>")
     def delete_user(user_id):
-        require_admin()
-        if not store.delete_user(_user_id(user_id)):
+        if not store.delete_user(_user_id(user_id), expected_version=_expected_version()):
             raise ApiError(404, {"error": "unknown_user"})
         return "", 204
 
-    def analyze_upload():
-        """요청 본문 JPEG 한 장 -> (Obs | Reject, 응답 기본값). 인식·임베딩 엔드포인트가 같이 쓴다."""
-        if request.mimetype != "image/jpeg":
-            raise ApiError(415, {"error": "use Content-Type: image/jpeg"})
-        result = engine.analyze(decode_jpeg(request.get_data()))
-        reply = {"threshold": MATCH_THRESHOLD, "npu_ms": round(result.npu_ms, 1)}
+    @app.post("/api/recognize")
+    @app.post("/ui/recognize")
+    def recognize():
+        started = time.monotonic()
+        result = analyze_jpeg()
+        reply = {"threshold": MATCH_THRESHOLD, "gpu_ms": round(result.gpu_ms, 1),
+                 "status": "ok", "match": None, "introduction": None, "score": None}
         if isinstance(result, Reject):
             reply["status"] = result.reason
         else:
-            reply.update({"status": "ok", "face": _face(result)})
-        return result, reply
-
-    @app.post("/api/recognize")
-    def recognize():
-        """프레임 한 장 -> 등록된 모두와의 유사도(높은 순)·문턱·얼굴 값·시간. 점수를 그대로 돌려준다."""
-        started = time.monotonic()
-        result, reply = analyze_upload()
-        if reply["status"] == "ok":
-            scores = sorted(({"user_id": uid, "score": round(float(result.emb @ emb), 4)}
-                             for uid, emb in store.embeddings().items()), key=lambda s: -s["score"])
-            reply.update({"scores": scores,
-                          "match": scores[0]["user_id"] if scores and scores[0]["score"] >= MATCH_THRESHOLD else None})
+            try:
+                match = store.match(result.emb, MATCH_THRESHOLD)
+            except AmbiguousMatch:
+                reply["status"] = "ambiguous"
+            else:
+                if match:
+                    uid, intro, score = match
+                    reply.update(match=uid, introduction=intro, score=round(score, 4))
         reply["elapsed_ms"] = round((time.monotonic() - started) * 1000)
         return jsonify(reply)
 
-    @app.post("/api/embed")
-    def embed():
-        """프레임 한 장 -> 임베딩(512-D, L2 정규화)·얼굴 값·시간. 아무것도 저장하지 않는다 —
-        사진 비교 화면은 기준 사진의 임베딩을 브라우저에 두고 코사인(두 단위 벡터의 내적)을 직접 잰다."""
+    def comparison_frame(field):
+        file = request.files.get(field)
+        if file is None:
+            raise ApiError(422, {"error": "frame_missing", "field": field})
+        result = analyze_file(file)
+        if isinstance(result, Reject):
+            raise ApiError(422, {"error": result.reason, "field": field})
+        return result
+
+    @app.post("/api/compare")
+    @app.post("/ui/compare")
+    def compare_faces():
         started = time.monotonic()
-        result, reply = analyze_upload()
-        if reply["status"] == "ok":
-            reply["embedding"] = [round(float(v), 5) for v in result.emb]
-        reply["elapsed_ms"] = round((time.monotonic() - started) * 1000)
-        return jsonify(reply)
+        reference = comparison_frame("reference")
+        frame = comparison_frame("frame")
+        score = float(reference.emb @ frame.emb)
+        return jsonify(status="ok", threshold=MATCH_THRESHOLD, same=score >= MATCH_THRESHOLD,
+                       score=round(score, 4), gpu_ms=round(reference.gpu_ms + frame.gpu_ms, 1),
+                       elapsed_ms=round((time.monotonic() - started) * 1000))
+
+    @app.errorhandler(UserIdTaken)
+    def user_id_taken(_error):
+        return jsonify(error="user_id_taken"), 409
+
+    @app.errorhandler(ProfileChanged)
+    def profile_changed(_error):
+        return jsonify(error="profile_changed"), 412
 
     @app.errorhandler(ApiError)
     def api_error(error):
